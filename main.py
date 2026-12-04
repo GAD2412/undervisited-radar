@@ -5,8 +5,10 @@ Pipeline per snapshot:
   2. Forecast log of the next 30 days' visits: a damped-growth curve whose persistence
      depends on favourite rate, session length and drift, plus a small tanh-net correction.
   3. Turn forecast minus required traffic into a probability, rank, and cut the list.
-Constants were fitted offline on the 12 public practice snapshots.
+Constants were fitted offline on the 12 public practice snapshots, with models
+compared by leaving one whole snapshot out at a time.
 Deterministic, standard library only, fixed work per game.
+Reads every /input/<id>.in and writes /output/<id>.out.
 """
 import json
 import math
