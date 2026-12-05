@@ -1,73 +1,28 @@
-"""Undervisited Radar V3: rank games under 25k visits likely to pass 100k in 30 days.
+"""Undervisited Radar V4: rank games under 25k visits likely to pass 100k in 30 days.
 
 Pipeline per snapshot:
-  1. Platform drift: median week-over-week ratio of established (25k+) games.
-  2. Robust traffic decomposition: centered MAD of Theil-Sen residuals, bounded
-     last-day residual influence, and two-day residual sign persistence.
-  3. Empirical Bayes slope shrinkage: market-adjusted Theil-Sen slope shrunk
-     toward an age-conditioned prior using OLS-proxy variance Sxx(m) + MAD.
-  4. Boundary-weighted damped-growth curve plus 5-net tanh residual ensemble,
-     fitted offline on the 12 public snapshots and validated via grouped LOSO.
-Deterministic, Python 3.13 standard library only, fixed work per game.
-Reads every /input/<id>.in and writes /output/<id>.out.
+  1. Platform drift from established (25k+) games and centered Theil-Sen residual
+     decomposition (MAD, bounded odd last-day influence, two-day persistence).
+  2. Empirical Bayes slope shrinkage toward age-conditioned priors via Sxx(m).
+  3. Boundary-weighted damped-growth curve plus single compact tanh student
+     distilled offline from the 5-net V3 teacher over 13 pruned features.
+Deterministic, Python 3.13 standard library only, reads /input/*.in -> /output/*.out.
 """
 import json
 import math
 import os
 import sys
 
-# Age-conditioned Empirical Bayes slope priors: (mu_prior, tau2_prior)
-PRIORS = {True: (-0.02123, 0.008191), False: (0.01314, 0.004188)}
-
-# Damped-growth curve: persistence (bias, favs, session, drift), daily growth
-# (bias, slope, favs, session, drift), offset, last-day weight, young-game term
-CURVE = [2.261, 0.5705, 0.1307, 4.743, 0.0412, 0.4798, -0.006155, 0.00716, 0.0006343, -0.4303, 0.178, 0.01199]
-
-NAMES = (
-    "lev ts q z drift young l1 l3 l7 lastmax maxshare wow up age lv peakago s7 spike mad psi_r persist"
-).split()
-MEAN = [4.658, 0.003596, 0.1841, -0.06685, -0.003489, 0.2563, 4.728, 4.75, 4.768, -0.516, 0.2059,
-        0.1834, 0.4065, 3.573, 8.059, 5.463, 0.01527, 0.2167, 0.1107, 0.004273, 0.02802]
-SCALE = [1.5, 0.06791, 1.064, 1.033, 0.1334, 0.4366, 1.571, 1.56, 1.55, 0.6263, 0.1832,
-         0.6543, 0.2036, 1.582, 1.316, 4.712, 0.1501, 0.3988, 0.1195, 0.1631, 0.2302]
-
-# Five 4-unit tanh residual nets: (input weights, hidden bias, output weights, output bias)
-NETS = [
-    ([[0.3564, 0.01028, -0.05706, -0.1829, -0.1065, -0.104, -0.2772, -0.09775, 0.4497, -0.1195, -0.1229, -0.1149, 0.04422, -0.5013, -0.09843, -0.1459, -0.2929, 0.03526, -0.268, 0.05796, -0.04227],
-      [-0.1661, -0.2907, 0.05132, -0.2471, -0.1924, -0.8369, 0.02881, 0.3704, -0.1335, 1.13, -0.4439, -0.04035, 0.007489, 0.9087, -0.1559, -0.7118, -0.418, 0.5757, -0.1757, -0.28, 0.2118],
-      [0.2206, -0.06254, 0.04519, -0.3083, -0.09454, -0.3879, 0.6339, -0.5995, 0.04979, -0.4675, -0.218, -0.2086, 0.04577, -0.5019, 0.01635, -0.1716, -0.3112, 2.589e-05, -0.2452, 0.08522, 0.08589],
-      [-0.8325, -0.3667, 0.1392, 0.05687, 0.1926, -0.01361, -0.2766, 0.09537, 0.4458, 0.1645, 0.5637, -0.1985, -0.08948, 0.2671, 0.3443, 0.1632, 0.2148, -0.09366, 0.2615, 0.01904, 0.07117]],
-     [0.8968, 0.8298, 0.4841, -1.036], [2.223, 0.5637, -1.07, 1.083], -0.3302),
-    ([[0.4149, 0.282, 0.05794, 0.0754, 0.05052, 0.05223, 0.06885, -0.6014, 0.09539, 0.1476, 0.4781, 0.04493, -0.01537, 0.01969, -0.08593, 0.05197, 0.1228, -0.09266, 0.1006, 0.02255, -0.101],
-      [-0.0869, 0.4561, 0.174, -0.1007, -0.4631, -0.4152, 0.4064, -0.2561, -0.03197, 0.1649, 0.1831, 0.6261, -0.1166, 1.182, -0.4842, -0.5504, -0.00841, -0.06466, -0.0448, -0.03776, 0.2085],
-      [0.04104, -0.4467, -0.01135, -0.1741, 0.09446, 0.1535, -0.18, -0.4908, 0.3909, -0.9023, -0.1715, -0.3768, 0.09215, 0.1345, 0.2934, -0.09345, 0.03989, 0.104, 0.009229, 0.04783, 0.6811],
-      [0.4901, -0.2548, -0.1527, 0.04319, 0.1435, 0.2844, 0.2282, -0.6081, -0.1523, -0.311, -0.2616, -0.3737, 0.08323, -0.9042, 0.3972, 0.4174, -0.1061, -0.1638, -0.08829, -0.006077, -0.1565]],
-     [-0.4804, 0.3614, 1.835, -0.8193], [-1.621, -1.49, -1.499, -1.881], 0.0855),
-    ([[0.1238, 0.177, -0.1998, -0.09186, -0.2833, 0.3822, -0.1712, 0.6133, 0.2209, 0.7449, -0.2981, 0.1792, 0.02388, 0.2824, -0.4798, -0.9618, -0.5563, 0.4786, -0.1802, -0.2715, 0.396],
-      [0.6522, 0.07221, -0.1036, -0.09822, -0.2623, 0.5963, -0.3038, 0.5963, -0.4943, 0.4141, -0.4954, 0.6984, 0.005555, 0.3399, -0.3046, -0.8046, -0.3845, 0.2968, -0.1319, -0.1211, 0.1077],
-      [0.1635, 0.4202, 0.005462, 0.1045, 0.02617, 0.4623, 0.6171, -1.298, 0.4049, -0.2524, 0.5714, -0.849, 0.1069, -0.2755, -0.09449, 0.3567, 0.5771, -0.1189, 0.05968, -0.05682, 0.1973],
-      [0.1519, -0.4179, -0.02335, -0.08888, 0.2541, -0.6918, 0.1054, -0.6944, 0.5907, -0.27, 0.2747, -0.2901, -0.1556, 0.4543, 0.1791, 0.1036, -0.03578, -0.1016, 0.06102, 0.1389, 0.3467]],
-     [0.2614, 0.1651, 0.3715, 1.121], [1.373, -1.849, -0.7919, -0.794], 0.6361),
-    ([[-0.2772, 0.1915, 0.002575, 0.134, 0.08231, -0.1108, -0.2741, -0.1822, 0.2204, -0.2144, -0.3993, 0.2822, -0.07809, -0.2685, 0.2044, 0.1113, 0.3487, 0.1662, 0.2176, 0.1051, -0.2278],
-      [0.3604, -0.1435, 0.03396, 0.1737, 0.1095, -0.0494, -0.5252, 0.7119, -0.7618, -0.3927, 0.1063, 0.5794, -0.1876, -0.1696, 0.1519, -0.08777, 0.04497, -0.1124, 0.1748, 0.1269, -0.1655],
-      [0.2486, -0.1028, -0.2664, 0.3573, 0.4444, 0.339, 0.1332, 0.2964, 0.4166, -1.831, -0.3921, 0.3558, -0.2722, -0.2214, -0.2817, 0.203, -0.005408, -0.6964, 0.24, 0.3425, 0.4737],
-      [-0.1134, -0.1224, 0.2807, 0.2291, 0.02282, 0.1183, -0.02928, 0.09463, -0.001751, -0.2228, 1.05, 0.2956, -0.2964, 0.4174, 0.2167, -0.7154, -0.3035, -0.5067, 0.2482, -0.1016, 0.8841]],
-     [-1.043, -0.3353, -1.16, -0.2679], [-1.533, 1.634, -0.5533, -0.5784], -0.8566),
-    ([[-0.3385, -0.3382, -0.3138, 0.178, 0.532, 0.6268, -0.307, 0.4834, 0.5485, -0.3571, -0.09643, -0.4766, 0.06969, -0.8877, 0.3211, 0.9088, -0.006971, -0.3564, 0.1513, 0.06527, 0.7282],
-      [-0.3653, 0.1648, 0.2423, -0.08045, -0.1293, -0.4415, -0.09469, -0.04852, 0.2151, 0.4822, 0.289, -0.002825, -0.03861, 0.6266, -0.1662, -0.7062, 0.0007856, 0.42, -0.07509, -0.04054, -0.5831],
-      [0.2742, -0.4262, 0.01601, -0.172, 0.06396, 0.005687, -0.1544, -0.4296, 0.07721, -0.8082, -0.08591, -0.2002, 0.1017, 0.1488, 0.221, -0.203, -0.05533, 0.007224, 0.003384, 0.07084, 0.5375],
-      [0.3216, 0.3625, 0.08367, 0.1033, 0.06901, 0.07169, -0.08423, -0.4114, 0.1593, 0.2296, 0.6879, -0.1228, -0.05479, 0.1569, -0.08489, 0.0245, 0.1192, -0.05789, 0.05981, 0.03551, -0.1551]],
-     [0.0002854, 0.3903, 1.588, -0.5171], [1.174, 1.566, -1.577, -1.432], 0.3355),
-]
-
+PRIORS = {True:(-0.0212,0.00819),False:(0.0131,0.00419)}
+CURVE = [2.26,0.57,0.131,4.74,0.0412,0.48,-0.00616,0.00716,0.000634,-0.43,0.178,0.012]
+MEAN = [4.66,0.0036,0.184,-0.0668,-0.00349,0.256,4.73,4.77,-0.516,3.57,0.111,0.00427,0.028]
+SCALE = [1.5,0.0679,1.06,1.03,0.133,0.437,1.57,1.55,0.626,1.58,0.12,0.163,0.23]
+W1 = [[-0.295,-0.351,0.00782,0.137,0.26,-0.22,0.0877,0.126,0.0444,-0.267,0.104,-0.233,-0.0476],[-0.15,0.45,0.0562,-0.141,-0.377,0.0122,-0.132,0.033,0.409,-0.325,-0.158,-0.0534,-0.257],[0.0107,-0.278,0.0569,0.00993,0.0386,-0.0156,-0.19,0.107,-0.204,-0.28,0.0375,0.149,0.107],[0.18,-0.479,0.0257,-0.187,0.0632,0.394,-0.044,0.0293,-0.4,0.74,-0.00872,0.0539,0.34],[0.218,-0.377,-0.0338,-0.139,-0.0927,0.126,0.0472,-0.00666,0.128,0.137,-0.292,-0.02,-0.0364],[-0.158,0.295,-0.0682,-0.0481,-0.0658,0.147,-0.0743,0.429,-0.0904,0.792,0.0998,0.0264,0.105],[0.27,-0.234,-0.134,0.0834,0.0721,0.166,0.0358,-0.0173,-0.583,-0.579,-0.0275,0.0711,0.165],[0.268,-0.664,-0.114,0.0359,0.29,0.37,-0.309,0.396,-0.37,-0.118,-0.0308,0.148,0.148]]
+B1 = [-0.275,0.00558,-0.589,1.25,1.24,0.281,-0.324,0.424]
+V = [0.624,0.584,0.697,-1.03,1.02,0.818,-0.652,0.779]
+C0 = -0.0398
 LIMIT = 25000
 TARGET = 100000
-CALIB = (1.983, -0.023)
-ZERO_DRIFT = 0.89
-ZERO_OVERRIDE = 0.6
-VIRAL_DRIFT = 1.1
-PICK_P = 0.27
-MIN_PICKS, MAX_PICKS = 2, 6
 
 
 def clip(x, lo, hi):
@@ -85,16 +40,14 @@ def sigmoid(x):
 
 
 def num(x):
-    """A finite number, or ValueError; a missing value counts as 0."""
     x = float(x or 0)
     if not math.isfinite(x):
         raise ValueError("not finite")
     return x
 
 
-def history(game):
-    """Daily visits as finite non-negative numbers, oldest first."""
-    return [max(num(x), 0.0) for x in game["daily_visits"][-28:]]
+def history(g):
+    return [max(num(x), 0.0) for x in g["daily_visits"][-28:]]
 
 
 def platform_drift(games):
@@ -111,105 +64,130 @@ def platform_drift(games):
     return clip(median(ratios), 0.5, 2.0) if len(ratios) >= 5 else 1.0
 
 
-def shrunk_slope(ts, m, mad, age, drift):
-    """Shrink individual slope toward age-conditioned prior using OLS-proxy variance."""
-    dd = math.log(drift) / 7.0
-    mu, tau2 = PRIORS[age < 14]
-    if m < 2:
-        return clip(mu + dd, -0.3, 0.3)
-    s_i2 = 0.5 * (1.4826 * mad) ** 2 + 0.5 * 0.0625 if m >= 3 else 0.0625
-    v_i = s_i2 / (m * (m * m - 1.0) / 12.0)
-    w = tau2 / (tau2 + v_i)
-    return clip(w * (ts - dd) + (1.0 - w) * mu + dd, -0.3, 0.3)
-
-
-def features(g, drift):
+def score_game(g, drift):
     d = history(g)
     age = max(num(g.get("days_since_release")), 1.0)
     a = d[-int(min(age, len(d))):]
     lg = [math.log1p(x) for x in a]
-    n = len(a)
-
-    def mean_log(k):
-        return math.log1p(sum(a[-k:]) / len(a[-k:]))
-
     visits = max(num(g["visits"]), 1.0)
-    fav_rate = (max(num(g.get("favorites")), 0.0) + 8) / (visits + 200)
-    session = max(num(g.get("avg_session_min")), 0.5)
+    q = (math.log((max(num(g.get("favorites")), 0.0) + 8) / (visits + 200)) + 3.2) / 0.5
+    z = (math.log(max(num(g.get("avg_session_min")), 0.5)) - 2.5) / 0.6
+    dr = math.log(drift)
+    yng = float(age < 14)
 
     w = lg[-10:]
     m = len(w)
     slopes = [(w[j] - w[i]) / (j - i) for i in range(m) for j in range(i + 1, m)]
     ts_raw = clip(median(slopes), -0.3, 0.3) if slopes else 0.0
     lev = median([y + ts_raw * (m - 1 - i) for i, y in enumerate(w)])
-
     if m <= 2:
-        mad, psi_r, persist = 0.0, 0.0, 0.0
+        mad = psi_r = persist = 0.0
     else:
         res = [w[i] - (lev - ts_raw * (m - 1 - i)) for i in range(m)]
-        med_r = median(res)
-        mad = median([abs(r - med_r) for r in res])
-        scale_r = max(1.4826 * mad, 0.08)
-        psi_r = scale_r * clip(res[-1] / scale_r, -1.5, 1.5)
+        mr = median(res)
+        mad = median([abs(r - mr) for r in res])
+        sr = max(1.4826 * mad, 0.08)
+        psi_r = sr * clip(res[-1] / sr, -1.5, 1.5)
         persist = math.copysign(min(abs(res[-1]), abs(res[-2])), res[-1]) if res[-1] * res[-2] > 0 else 0.0
 
-    ts = shrunk_slope(ts_raw, m, mad, age, drift)
+    dd = dr / 7.0
+    mu, tau2 = PRIORS[age < 14]
+    if m < 2:
+        ts = clip(mu + dd, -0.3, 0.3)
+    else:
+        si2 = 0.5 * (1.4826 * mad) ** 2 + 0.03125 if m >= 3 else 0.0625
+        wt = tau2 / (tau2 + si2 / (m * (m * m - 1.0) / 12.0))
+        ts = clip(wt * (ts_raw - dd) + (1.0 - wt) * mu + dd, -0.3, 0.3)
 
-    r = lg[-7:]
-    mid, avg = (len(r) - 1) / 2, sum(r) / len(r)
-    den = sum((i - mid) ** 2 for i in range(len(r)))
-    s7 = sum((i - mid) * (y - avg) for i, y in enumerate(r)) / den if den else 0.0
+    l1 = lg[-1]
+    l7 = math.log1p(sum(a[-7:]) / len(a[-7:]))
+    lastmax = l1 - math.log1p(max(a))
+    feats = [lev, ts, q, z, dr, yng, l1, l7, lastmax, math.log(age), mad, psi_r, persist]
 
-    peak = max(a)
-    top = sorted(a, reverse=True)
-    before = math.log1p(sum(a[-14:-7]) / len(a[-14:-7])) if n > 7 else lg[0]
-    return {
-        "lev": lev, "ts": ts,
-        "q": (math.log(fav_rate) + 3.2) / 0.5,
-        "z": (math.log(session) - 2.5) / 0.6,
-        "drift": math.log(drift),
-        "young": float(age < 14),
-        "l1": lg[-1], "l3": mean_log(3), "l7": mean_log(7),
-        "lastmax": lg[-1] - math.log1p(peak),
-        "maxshare": peak / max(sum(a), 1),
-        "wow": clip(mean_log(7) - before, -3, 3),
-        "up": sum(a[i] > a[i - 1] for i in range(max(1, n - 7), n)) / 7,
-        "age": math.log(age),
-        "lv": math.log(visits),
-        "peakago": n - 1 - a.index(peak),
-        "s7": clip(s7, -0.6, 0.6),
-        "spike": math.log1p(top[0]) - math.log1p(top[1] if n > 1 else top[0]),
-        "mad": mad, "psi_r": psi_r, "persist": persist,
-    }
-
-
-def curve_forecast(f):
-    """Log of 30-day visits under growth that fades by a factor phi each day."""
     p0, pq, pz, pd, g0, gs, gq, gz, gd, offset, last_w, gy = CURVE
-    phi = sigmoid(p0 + pq * f["q"] + pz * f["z"] + pd * f["drift"])
-    g = g0 + gs * f["ts"] + gq * f["q"] + gz * f["z"] + gd * f["drift"] + gy * f["young"]
-    reach, total = 0.0, 0.0
+    phi = sigmoid(p0 + pq * q + pz * z + pd * dr)
+    gr = g0 + gs * ts + gq * q + gz * z + gd * dr + gy * yng
+    reach, tot = 0.0, 0.0
     for day in range(1, 31):
         reach += phi ** day
-        total += math.exp(clip(g * reach, -8, 8))
-    level = (1 - last_w) * f["lev"] + last_w * f["l1"]
-    return level + math.log(total) + offset
+        tot += math.exp(clip(gr * reach, -8, 8))
+    curve = (1 - last_w) * lev + last_w * l1 + math.log(tot) + offset
+
+    x = [clip((fv - m0) / s0, -4, 4) for fv, m0, s0 in zip(feats, MEAN, SCALE)]
+    corr = C0 + sum(vh * math.tanh(bh + sum(wi * xi for wi, xi in zip(row, x))) for row, bh, vh in zip(W1, B1, V))
+    need = math.log(max(TARGET - visits, 1))
+    return sigmoid(1.983 * (curve + corr - need) - 0.023)
+
+W_DCG = [1.0 / math.log2(i + 2) for i in range(10)]
+DEN = [0.0] + [sum(W_DCG[:n]) for n in range(1, 11)]
 
 
-def correction(f):
-    x = [clip((f[k] - m) / s, -4, 4) for k, m, s in zip(NAMES, MEAN, SCALE)]
-    out = 0.0
-    for weights, bias, v, c in NETS:
-        out += c + sum(vh * math.tanh(b + sum(wi * xi for wi, xi in zip(row, x)))
-                       for row, b, vh in zip(weights, bias, v))
-    return out / len(NETS)
-
-
-def probability(g, drift):
-    f = features(g, drift)
-    need = math.log(max(TARGET - num(g["visits"]), 1))
-    margin = curve_forecast(f) + correction(f) - need
-    return sigmoid(CALIB[0] * margin + CALIB[1])
+def bayes_top_k(probs_desc):
+    """Exact Poisson-Binomial DP over active candidates (p >= 0.15) optimizing final utility."""
+    k_max = min(10, len(probs_desc))
+    ps = [p if p >= 0.15 else 0.0 for p in probs_desc[:18]]
+    dp = [0.0] * 11
+    dp[0] = 1.0
+    for p in reversed(ps[k_max:]):
+        q0 = 1.0 - p
+        n10 = dp[10] + p * dp[9]
+        for r in range(9, 0, -1):
+            dp[r] = q0 * dp[r] + p * dp[r - 1]
+        dp[0] = q0 * dp[0]
+        dp[10] = n10
+    suf = [None] * (k_max + 1)
+    suf[k_max] = dp[:]
+    for k in range(k_max - 1, -1, -1):
+        p = ps[k]
+        q0 = 1.0 - p
+        nd = [q0 * dp[0]] + [q0 * dp[r] + p * dp[r - 1] for r in range(1, 10)] + [dp[10] + p * dp[9]]
+        dp = nd
+        suf[k] = dp[:]
+    states = [(1.0, 0, 0.0)]
+    best_k, best_u = 1, -1.0
+    for k in range(1, k_max + 1):
+        p = ps[k - 1]
+        q0 = 1.0 - p
+        wk = W_DCG[k - 1]
+        ns = []
+        if q0 > 0.0:
+            ns.extend((pr * q0, mi, g) for pr, mi, g in states)
+        if p > 0.0:
+            ns.extend((pr * p, mi + 1, g + wk) for pr, mi, g in states)
+        states = ns
+        dpo = suf[k]
+        cum = [[0.0] * 11 for _ in range(k + 1)]
+        for mi in range(k + 1):
+            mass = [0.0] * 11
+            for r in range(11):
+                nn = k if mi + r < k else (10 if mi + r > 10 else mi + r)
+                mass[nn] += dpo[r]
+            s = 0.0
+            for nn in range(k, 11):
+                s += mass[nn]
+                cum[mi][nn] = s
+        u = 0.0
+        dk, d10 = DEN[k], DEN[10]
+        for pr, mi, g in states:
+            if g <= 0.0:
+                continue
+            sk, s10 = g / dk, g / d10
+            for bar in (0.2, 0.4, 0.6):
+                thr = bar - 1e-9
+                if sk >= thr:
+                    if s10 >= thr:
+                        u += 2.0 * pr
+                    else:
+                        bn = k
+                        for nn in range(k + 1, 11):
+                            if g / DEN[nn] >= thr:
+                                bn = nn
+                            else:
+                                break
+                        u += 2.0 * pr * cum[mi][bn]
+        if u > best_u + 1e-12:
+            best_u, best_k = u, k
+    return best_k
 
 
 def rank(snapshot):
@@ -221,19 +199,17 @@ def rank(snapshot):
             gid = g["id"]
             if not isinstance(gid, str) or gid in seen or type(g["visits"]) not in (int, float) or not num(g["visits"]) < LIMIT:
                 continue
-            scored.append((-probability(g, drift), gid))
+            scored.append((-score_game(g, drift), gid))
             seen[gid] = True
         except (KeyError, TypeError, ValueError, ArithmeticError, IndexError):
             continue
     scored.sort()
-    if not scored:
+    if not scored or (drift < 0.89 and -scored[0][0] < 0.6):
         return []
-    if drift < ZERO_DRIFT and -scored[0][0] < ZERO_OVERRIDE:
-        return []
-    if drift > VIRAL_DRIFT:
+    if drift > 1.1:
         size = 10
     else:
-        size = int(clip(sum(-p > PICK_P for p, _ in scored), MIN_PICKS, MAX_PICKS))
+        size = bayes_top_k([-p for p, _ in scored])
     return [gid for _, gid in scored[:size]]
 
 
