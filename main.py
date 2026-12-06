@@ -20,4 +20,5 @@ for fn in os.listdir("/input"):
         sc = 1.8 * lev - 0.8 * max(w) - log(1e5 - v) + 11.6 * s + 5.2 * lm - ps[-1] + ps[0] + 8.8 * max(s, 0) * (log(max(g["avg_session_min"], 0.5)) - 2.5)
         if sc > -4.1:
           out.append((-sc, g["id"]))
-    json.dump([i for _, i in sorted(out)[:10]], open(f"/output/{fn[:-3]}.out", "w"))
+    out.sort()
+    json.dump([i for _, i in out[:10]], open(f"/output/{fn[:-3]}.out", "w"))
